@@ -1,5 +1,6 @@
 #!/usr/bin/env swift
 import Foundation
+import AppKit
 import PDFKit
 import CoreGraphics
 
@@ -12,12 +13,13 @@ struct Options {
     var pageRange: String = ""     // e.g. "32-35" (1-based inclusive, exact)
     var oddFirst: Bool = false     // default: even-first so rear-feed inkjets exit in 1/2, 3/4, 5/6 order
     var makeTest: Bool = false     // generate 2-sheet orientation calibration test PDFs
+    var reveal: Bool = false       // open output directory in Finder when finished
     var outputDir: String = ""
 }
 
 func printUsage() {
     print("""
-    mac-manual-duplex — Zero-dependency macOS manual duplex PDF splitter (vector-sharp, anti-multifeed)
+    mac-manual-duplex — macOS manual duplex PDF splitter (no third-party dependencies, vector-sharp, anti-multifeed)
 
     Usage:
       swift manual-duplex.swift <input.pdf> [options]
@@ -29,6 +31,7 @@ func printUsage() {
       --range <A-B>       Exact 1-based page range to split (e.g. 32-35 for reprinting ruined pages)
       --odd-first         Label Odd pages as Step 1 instead of Even pages (for face-down printers)
       --out <dir>         Custom output directory
+      --reveal            Open the output folder in Finder when finished
       --test              Generate 2-sheet orientation calibration test PDFs
       -h, --help          Show this help message
     """)
@@ -36,6 +39,7 @@ func printUsage() {
 
 func parseArgs() -> Options {
     var opts = Options()
+    var positionals: [String] = []
     let args = Array(CommandLine.arguments.dropFirst())
     if args.isEmpty {
         printUsage()
@@ -52,6 +56,8 @@ func parseArgs() -> Options {
             opts.makeTest = true
         case "--odd-first":
             opts.oddFirst = true
+        case "--reveal":
+            opts.reveal = true
         case "--nup":
             i += 1
             if i < args.count, let v = Int(args[i]), [1, 2, 4].contains(v) {
@@ -70,16 +76,35 @@ func parseArgs() -> Options {
             }
         case "--range":
             i += 1
-            if i < args.count { opts.pageRange = args[i] }
+            guard i < args.count else {
+                fputs("❌ --range 缺少参数值\n", stderr)
+                exit(1)
+            }
+            opts.pageRange = args[i]
         case "--out":
             i += 1
-            if i < args.count { opts.outputDir = args[i] }
-        default:
-            if !a.hasPrefix("-") && opts.inputPath.isEmpty {
-                opts.inputPath = a
+            guard i < args.count else {
+                fputs("❌ --out 缺少参数值\n", stderr)
+                exit(1)
             }
+            opts.outputDir = args[i]
+        default:
+            if a.hasPrefix("-") {
+                fputs("❌ 未知参数：\(a)\n", stderr)
+                printUsage()
+                exit(1)
+            }
+            positionals.append(a)
         }
         i += 1
+    }
+    if positionals.count > 1 {
+        fputs("❌ 多余的位置参数：\(positionals[1])\n", stderr)
+        printUsage()
+        exit(1)
+    }
+    if let first = positionals.first {
+        opts.inputPath = first
     }
     return opts
 }
@@ -89,9 +114,20 @@ func parseArgs() -> Options {
 let a4Width: CGFloat = 595.28
 let a4Height: CGFloat = 841.89
 
-func makeBlankA4Page() -> PDFPage {
+func effectivePageSize(_ page: PDFPage) -> CGSize {
+    let box = page.bounds(for: .cropBox)
+    let rot = ((page.rotation % 360) + 360) % 360
+    if rot == 90 || rot == 270 {
+        return CGSize(width: box.height, height: box.width)
+    }
+    return box.size
+}
+
+func makeBlankPage(size: CGSize) -> PDFPage {
+    let w = size.width > 0 ? size.width : a4Width
+    let h = size.height > 0 ? size.height : a4Height
     let data = NSMutableData()
-    var rect = CGRect(x: 0, y: 0, width: a4Width, height: a4Height)
+    var rect = CGRect(x: 0, y: 0, width: w, height: h)
     let consumer = CGDataConsumer(data: data as CFMutableData)!
     let ctx = CGContext(consumer: consumer, mediaBox: &rect, nil)!
     ctx.beginPDFPage(nil)
@@ -101,20 +137,22 @@ func makeBlankA4Page() -> PDFPage {
 }
 
 func drawVectorPage(_ page: PDFPage, into ctx: CGContext, targetRect: CGRect, drawBorder: Bool) {
-    let box = page.bounds(for: .mediaBox)
-    guard box.width > 0, box.height > 0 else { return }
+    let size = effectivePageSize(page)
+    let w = size.width
+    let h = size.height
+    guard w > 0, h > 0 else { return }
 
     ctx.saveGState()
     ctx.clip(to: targetRect)
 
-    let scale = min(targetRect.width / box.width, targetRect.height / box.height)
-    let dx = targetRect.minX + (targetRect.width - box.width * scale) / 2.0
-    let dy = targetRect.minY + (targetRect.height - box.height * scale) / 2.0
+    let scale = min(targetRect.width / w, targetRect.height / h)
+    let dx = targetRect.minX + (targetRect.width - w * scale) / 2.0
+    let dy = targetRect.minY + (targetRect.height - h * scale) / 2.0
 
     ctx.translateBy(x: dx, y: dy)
     ctx.scaleBy(x: scale, y: scale)
-    ctx.translateBy(x: -box.minX, y: -box.minY)
-    page.draw(with: .mediaBox, to: ctx)
+    // PDFPage.draw(with:to:) already accounts for box origin and /Rotate.
+    page.draw(with: .cropBox, to: ctx)
     ctx.restoreGState()
 
     if drawBorder {
@@ -194,13 +232,25 @@ func renderNUpPass(pages: [PDFPage], sideIndices: [Int], nUp: Int, flipForBackSi
 
 // MARK: - Orientation Calibration Test Generator
 
+func ensureDirectory(_ url: URL) {
+    do {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    } catch {
+        fputs("❌ 无法创建输出目录：\(url.path)（\(error.localizedDescription)）\n", stderr)
+        exit(1)
+    }
+}
+
 func generateTestSheets(outDir: URL) {
-    try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    ensureDirectory(outDir)
 
     func drawTestPDF(pages: [(String, String)], filename: String) {
         let url = outDir.appendingPathComponent(filename)
         var mediaBox = CGRect(x: 0, y: 0, width: a4Width, height: a4Height)
-        guard let ctx = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else { return }
+        guard let ctx = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else {
+            fputs("❌ 无法创建输出文件：\(url.path)\n", stderr)
+            exit(1)
+        }
 
         for (bigNum, note) in pages {
             ctx.beginPDFPage(nil)
@@ -261,6 +311,9 @@ if opts.makeTest {
         ? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("双面方向测试页")
         : URL(fileURLWithPath: custom)
     generateTestSheets(outDir: dir)
+    if opts.reveal {
+        NSWorkspace.shared.open(dir)
+    }
     exit(0)
 }
 
@@ -275,18 +328,47 @@ guard let srcDoc = PDFDocument(url: inputURL) else {
     exit(1)
 }
 
+if srcDoc.isLocked {
+    fputs("❌ PDF 已加密，请先在「预览」中导出为未加密 PDF\n", stderr)
+    exit(1)
+}
+
 let totalSrcPages = srcDoc.pageCount
+guard totalSrcPages > 0 else {
+    fputs("❌ PDF 没有任何页面（0 页）：\(opts.inputPath)\n", stderr)
+    exit(1)
+}
+
 var startPage = 1
 var endPage = totalSrcPages
 
 if !opts.pageRange.isEmpty {
-    let parts = opts.pageRange.split(separator: "-").map { Int($0.trimmingCharacters(in: .whitespaces)) }
+    var normalized = opts.pageRange
+    for dash in ["–", "—", "~", "～", "－"] {
+        normalized = normalized.replacingOccurrences(of: dash, with: "-")
+    }
+    normalized = normalized.filter { !$0.isWhitespace }
+
+    let parts = normalized.split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
     if parts.count == 2, let s = parts[0], let e = parts[1], s >= 1, e >= s {
-        startPage = min(s, totalSrcPages)
-        endPage = min(e, totalSrcPages)
+        if s > totalSrcPages {
+            fputs("❌ 起始页 \(s) 超出总页数 \(totalSrcPages)\n", stderr)
+            exit(1)
+        }
+        startPage = s
+        if e > totalSrcPages {
+            fputs("⚠️ 结束页 \(e) 超出总页数 \(totalSrcPages)，已自动截断至第 \(totalSrcPages) 页\n", stderr)
+            endPage = totalSrcPages
+        } else {
+            endPage = e
+        }
     } else if parts.count == 1, let single = parts[0], single >= 1 {
-        startPage = min(single, totalSrcPages)
-        endPage = startPage
+        if single > totalSrcPages {
+            fputs("❌ 起始页 \(single) 超出总页数 \(totalSrcPages)\n", stderr)
+            exit(1)
+        }
+        startPage = single
+        endPage = single
     } else {
         fputs("❌ 页码范围格式无效：\(opts.pageRange)（正确示例：32-35）\n", stderr)
         exit(1)
@@ -299,13 +381,22 @@ for p in startPage...endPage {
         selectedPages.append(page)
     }
 }
+guard !selectedPages.isEmpty else {
+    fputs("❌ 无法读取所选页码范围：第 \(startPage)-\(endPage) 页\n", stderr)
+    exit(1)
+}
+
+let blankPageSize = selectedPages.last.map { effectivePageSize($0) } ?? CGSize(width: a4Width, height: a4Height)
 
 let baseName = inputURL.deletingPathExtension().lastPathComponent
 let nUpTag = opts.nUp == 1 ? "原版1合一" : "\(opts.nUp)合一"
+let defaultDirName = opts.pageRange.isEmpty
+    ? "\(baseName)_手动双面_\(nUpTag)"
+    : "\(baseName)_手动双面_\(nUpTag)_第\(startPage)-\(endPage)页"
 let outDir: URL = opts.outputDir.isEmpty
-    ? inputURL.deletingLastPathComponent().appendingPathComponent("\(baseName)_手动双面_\(nUpTag)")
+    ? inputURL.deletingLastPathComponent().appendingPathComponent(defaultDirName)
     : URL(fileURLWithPath: opts.outputDir)
-try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+ensureDirectory(outDir)
 
 // Calculate logical sides after N-up
 let totalSidesRaw = Int(ceil(Double(selectedPages.count) / Double(opts.nUp)))
@@ -340,10 +431,18 @@ while sideCursor < totalSidesRaw {
         func writeDirect(_ indices: [Int], to url: URL) {
             let doc = PDFDocument()
             for (k, idx) in indices.enumerated() {
-                let page = idx < selectedPages.count ? selectedPages[idx] : makeBlankA4Page()
+                let page: PDFPage
+                if idx < selectedPages.count, let copied = selectedPages[idx].copy() as? PDFPage {
+                    page = copied
+                } else {
+                    page = makeBlankPage(size: blankPageSize)
+                }
                 doc.insert(page, at: k)
             }
-            doc.write(to: url)
+            if !doc.write(to: url) {
+                fputs("❌ 无法写入输出文件：\(url.path)\n", stderr)
+                exit(1)
+            }
         }
         if opts.oddFirst {
             writeDirect(oddSideIndices, to: step1URL)
@@ -368,3 +467,6 @@ while sideCursor < totalSidesRaw {
 }
 
 print("\n🎉 全部拆分完成！每批按【第1步先打】→ 晾1分钟搓松纸 → 翻面塞回 → 【第2步再打】，出纸即为完美正序！")
+if opts.reveal {
+    NSWorkspace.shared.open(outDir)
+}
