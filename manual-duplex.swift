@@ -4,6 +4,21 @@ import AppKit
 import PDFKit
 import CoreGraphics
 
+// MARK: - Terminal Styling
+
+let useColor = isatty(STDOUT_FILENO) != 0 && ProcessInfo.processInfo.environment["NO_COLOR"] == nil
+
+func style(_ s: String, _ code: String) -> String {
+    useColor ? "\u{1B}[\(code)m\(s)\u{1B}[0m" : s
+}
+
+func bold(_ s: String) -> String   { style(s, "1") }
+func dim(_ s: String) -> String    { style(s, "2") }
+func red(_ s: String) -> String    { style(s, "31") }
+func green(_ s: String) -> String  { style(s, "32") }
+func yellow(_ s: String) -> String { style(s, "33") }
+func cyan(_ s: String) -> String   { style(s, "36") }
+
 // MARK: - CLI Options
 
 struct Options {
@@ -19,21 +34,31 @@ struct Options {
 
 func printUsage() {
     print("""
-    mac-manual-duplex — macOS manual duplex PDF splitter (no third-party dependencies, vector-sharp, anti-multifeed)
+    \(bold("mac-manual-duplex")) — macOS 手动双面防重张拆页工具 \(dim("（无第三方依赖 · 纯矢量）"))
 
-    Usage:
-      swift manual-duplex.swift <input.pdf> [options]
+    \(bold("用法"))
+      swift manual-duplex.swift <input.pdf> [选项]
       swift manual-duplex.swift --test [output_dir]
 
-    Options:
-      --nup <1|2|4>       Pages per side: 1 (default), 2 (landscape 2-up, auto duplex-aligned), 4 (2x2 grid)
-      --sheets <N>        Max physical sheets per batch (default: 8, prevents inkjet multi-feed jams)
-      --range <A-B>       Exact 1-based page range to split (e.g. 32-35 for reprinting ruined pages)
-      --odd-first         Label Odd pages as Step 1 instead of Even pages (for face-down printers)
-      --out <dir>         Custom output directory
-      --reveal            Open the output folder in Finder when finished
-      --test              Generate 2-sheet orientation calibration test PDFs
-      -h, --help          Show this help message
+    \(bold("选项"))
+      \(cyan("--nup <1|2|4>"))       每面排版页数：1（默认）/ 2（横向双页，自动翻转对齐）/ 4（2×2 网格）
+      \(cyan("--sheets <N>"))        每批最多物理纸张数（默认：8，防喷墨机粘纸重张）
+      \(cyan("--range <A-B>"))       精准页码范围（1-based 含首尾，支持单页与多种连接符）
+      \(cyan("--odd-first"))         将奇数面标为第 1 步先打（适合出纸面朝下的打印机）
+      \(cyan("--out <dir>"))         自定义输出目录
+      \(cyan("--reveal"))            完成后自动在 Finder 中打开输出目录
+      \(cyan("--test"))              生成 2 张双面方向校准测试页
+      \(cyan("-h, --help"))          显示此帮助信息
+
+    \(bold("示例"))
+      \(dim("# 2合一省纸，每批 8 张，默认先偶后奇"))
+      swift manual-duplex.swift report.pdf --nup 2 --sheets 8
+
+      \(dim("# 补打第 32–35 页，完成后打开输出文件夹"))
+      swift manual-duplex.swift report.pdf --range 32-35 --reveal
+
+      \(dim("# 生成 2 张新打印机方向测试页"))
+      swift manual-duplex.swift --test
     """)
 }
 
@@ -298,7 +323,7 @@ func generateTestSheets(outDir: URL) {
                 filename: "00_方向测试_【第1步先打】偶数页（2张）.pdf")
     drawTestPDF(pages: [("1", "第 1 页（后打）· 完成后应朝上且与第 2 页箭头同向"), ("3", "第 3 页（后打）· 完成后应朝上且与第 4 页箭头同向")],
                 filename: "00_方向测试_【第2步再打】奇数页（2张）.pdf")
-    print("✅ 已生成 2 张双面方向测试页：\(outDir.path)")
+    print("\(green("✅ 已生成 2 张双面方向测试页"))：\(dim(outDir.path))")
 }
 
 // MARK: - Main Execution
@@ -402,12 +427,18 @@ ensureDirectory(outDir)
 let totalSidesRaw = Int(ceil(Double(selectedPages.count) / Double(opts.nUp)))
 let sidesPerBatch = opts.sheetsPerBatch * 2
 
-print("📄 源文件：\(inputURL.lastPathComponent)（共 \(totalSrcPages) 页）")
-print("✂️  范围：第 \(startPage)–\(endPage) 页（共 \(selectedPages.count) 页） | 排版：\(nUpTag) | 每批上限：\(opts.sheetsPerBatch) 张双面")
-print("📁 输出目录：\(outDir.path)\n")
+let orderDesc = opts.oddFirst ? "先打奇数面" : "先打偶数面"
+print(cyan("╭─ mac-manual-duplex ─────────────────────────╮"))
+print("  📄 \(cyan("源文件"))  \(bold(inputURL.lastPathComponent)) \(dim("（共 \(totalSrcPages) 页）"))")
+print("  ✂️  \(cyan("范围"))    第 \(startPage)–\(endPage) 页 \(dim("（共 \(selectedPages.count) 页）"))")
+print("  🧩 \(cyan("排版"))    \(nUpTag) · 每批上限 \(opts.sheetsPerBatch) 张 · \(orderDesc)")
+print("  📁 \(cyan("输出"))    \(dim(outDir.path))")
+print(cyan("╰─────────────────────────────────────────────╯"))
+print("")
 
 var sideCursor = 0
 var batchIdx = 1
+var totalSheets = 0
 
 while sideCursor < totalSidesRaw {
     let batchSideCountRaw = min(sidesPerBatch, totalSidesRaw - sideCursor)
@@ -461,12 +492,23 @@ while sideCursor < totalSidesRaw {
         }
     }
 
-    print("✅ \(tag) -> \(batchSheets) 张双面（\(nUpTag)）")
+    let batchLabel = String(format: "第%02d批", batchIdx)
+    print("  ✅ \(bold(batchLabel))  原\(srcPStart)-\(srcPEnd)页  \(dim("→"))  \(batchSheets) 张双面")
+    totalSheets += batchSheets
     sideCursor += batchSideCountRaw
     batchIdx += 1
 }
 
-print("\n🎉 全部拆分完成！每批按【第1步先打】→ 晾1分钟搓松纸 → 翻面塞回 → 【第2步再打】，出纸即为完美正序！")
+let batchCount = batchIdx - 1
+let firstSide = opts.oddFirst ? "奇数面" : "偶数面"
+let secondSide = opts.oddFirst ? "偶数面" : "奇数面"
+print("")
+print("\(green(bold("🎉 全部拆分完成！"))) \(dim("（共 \(batchCount) 批 · \(totalSheets) 张双面纸）"))")
+print(dim("   打印步骤："))
+print(dim("     1. 先打【第1步】\(firstSide)"))
+print(dim("     2. 晾 1 分钟让墨水干透，搓松纸张"))
+print(dim("     3. 翻面塞回（空白面朝自己、页眉朝下）"))
+print(dim("     4. 再打【第2步】\(secondSide)"))
 if opts.reveal {
     NSWorkspace.shared.open(outDir)
 }
